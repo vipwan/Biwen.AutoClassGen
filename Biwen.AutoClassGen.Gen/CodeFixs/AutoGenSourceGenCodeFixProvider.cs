@@ -34,7 +34,7 @@ internal sealed class AutoGenSourceGenCodeFixProvider : CodeFixProvider
         Desc.GEN001,
         Desc.GEN011,
         Desc.GEN021,
-        Desc.GEN031
+        Desc.GEN031,
     ];
 
     public override async Task RegisterCodeFixesAsync(CodeFixContext context)

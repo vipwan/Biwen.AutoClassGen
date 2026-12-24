@@ -38,7 +38,7 @@ public class AssemblyMetadataGenerator : IIncrementalGenerator
         nameof(AssemblyVersionAttribute),
         nameof(NeutralResourcesLanguageAttribute),
         nameof(TargetFrameworkAttribute),
-        "UserSecretsIdAttribute"];
+        "UserSecretsIdAttribute",];
 
     private const string AssemblyVersionAttributeMetadataName = "System.Reflection.AssemblyVersionAttribute";
     private const string ONamespace = "build_property.rootnamespace";//命名空间

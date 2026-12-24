@@ -75,7 +75,7 @@ internal class AutoDtoAnalyzer : DiagnosticAnalyzer
         RuleGEN044,
         RuleGEN045,
         RuleGEN046,
-        RuleGEN047];
+        RuleGEN047,];
 
     public override void Initialize(AnalysisContext context)
     {

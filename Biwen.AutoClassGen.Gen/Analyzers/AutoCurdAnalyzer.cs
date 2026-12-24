@@ -45,7 +45,7 @@ public class AutoCurdAnalyzer : DiagnosticAnalyzer
         [
         InvalidDbContextDescriptor,
         DuplicateAutoCurdDescriptor,
-        MissingDbSetDescriptor
+        MissingDbSetDescriptor,
         ];
 
     public override void Initialize(AnalysisContext context)
