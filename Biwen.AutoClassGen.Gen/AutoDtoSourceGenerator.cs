@@ -40,220 +40,154 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
     private const string AutoDtoComplexAttributeName = "Biwen.AutoClassGen.Attributes.AutoDtoComplexAttribute";
 
 
-    private record class ComplexNodeInfo(TypeDeclarationSyntax Node, AttributeData AttributeData);
+    private sealed record DtoOutput(GeneratedSource? Source, bool Nested, string? Error = null);
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
-        #region AutoDtoAttribute
+        var regular = Register(AttributeMetadataNameDto, false, false);
+        var generic = Register(GenericAutoDtoAttributeName, true, false);
+        var mapped = Register(GenericAutoDtoWithMapperAttributeName, true, true);
 
-        var nodesDto = context.SyntaxProvider.ForAttributeWithMetadataName(
-            AttributeMetadataNameDto,
-            // 添加初步过滤：必须是类型声明，且必须是 partial 类，且不能是抽象类
-            (syntaxNode, _) =>
-                syntaxNode is TypeDeclarationSyntax typeDecl &&
-                typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.PartialKeyword)) &&
-                !typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.AbstractKeyword)),
-            (syntaxContext, _) => syntaxContext).Collect();
+        // 只有自动生成的嵌套 DTO 可能由多个根共享。去重后恢复为逐文件输出。
+        var shared = regular.Combine(generic).Combine(mapped)
+            .SelectMany(static (groups, _) => groups.Left.Left.Concat(groups.Left.Right).Concat(groups.Right)
+                .GroupBy(source => source.HintName, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First()))
+            .WithTrackingName("AutoDto.NestedSource");
+        context.RegisterSourceOutput(shared, GeneratedSource.Emit);
 
-        var nodesDtoG = context.SyntaxProvider.ForAttributeWithMetadataName(
-            GenericAutoDtoAttributeName,
-            // 添加相同的初步过滤条件
-            (syntaxNode, _) =>
-                syntaxNode is TypeDeclarationSyntax typeDecl &&
-                typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.PartialKeyword)) &&
-                !typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.AbstractKeyword)),
-            (syntaxContext, _) => syntaxContext).Collect();
-
-        // 新增: AutoDtoWithMapperAttribute<T>
-        var nodesDtoWithMapperG = context.SyntaxProvider.ForAttributeWithMetadataName(
-            GenericAutoDtoWithMapperAttributeName,
-            // 添加相同的初步过滤条件
-            (syntaxNode, _) =>
-                syntaxNode is TypeDeclarationSyntax typeDecl &&
-                typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.PartialKeyword)) &&
-                !typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.AbstractKeyword)),
-            (syntaxContext, _) => syntaxContext).Collect();
-
-        #endregion
-
-        #region AutoDtoComplexAttribute
-
-        // 检测复杂DTO特性
-        var nodesComplex = context.SyntaxProvider.ForAttributeWithMetadataName(
-            AutoDtoComplexAttributeName,
-            // 添加初步过滤：必须是类型声明，且必须是 partial 类，且不能是抽象类
-            (syntaxNode, _) =>
-                syntaxNode is TypeDeclarationSyntax typeDecl &&
-                typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.PartialKeyword)) &&
-                !typeDecl.Modifiers.Any(m => m.IsKind(SyntaxKind.AbstractKeyword)),
-            (syntaxContext, _) => new ComplexNodeInfo(
-                (TypeDeclarationSyntax)syntaxContext.TargetNode,
-                syntaxContext.Attributes.First()
-            )).Collect();
-
-        #endregion
-
-        // 组合
-        var join = nodesDto.Combine(nodesDtoG); // (dto, genericDto)
-        var join2 = join.Combine(nodesDtoWithMapperG); // ((dto, genericDto), genericWithMapper)
-        var joinWithComplex = join2.Combine(nodesComplex); // (((dto, genericDto), genericWithMapper), complex)
-        var comp = context.CompilationProvider.Combine(joinWithComplex);
-
-        // RegisterSourceOutput
-        context.RegisterSourceOutput(comp,
-            (ctx, nodes) =>
-            {
-                // 解构
-                var compilation = nodes.Left;
-                var dtoNodes = nodes.Right.Left.Left.Left;      // nodesDto
-                var genericDtoNodes = nodes.Right.Left.Left.Right; // nodesDtoG
-                var genericDtoWithMapperNodes = nodes.Right.Left.Right; // nodesDtoWithMapperG
-                var complexNodes = nodes.Right.Right; // nodesComplex
-
-                var meta1 = GetMeta(dtoNodes, compilation, isGeneric: false, isGenericWithMapper: false);
-                var meta2 = GetMeta(genericDtoNodes, compilation, isGeneric: true, isGenericWithMapper: false);
-                var meta3 = GetMeta(genericDtoWithMapperNodes, compilation, isGeneric: true, isGenericWithMapper: true);
-
-                List<AutoDtoMetadata> metadataList = [.. meta1, .. meta2, .. meta3];
-
-                // 复杂DTO标记
-                foreach (var complexNode in complexNodes)
-                {
-                    var typeDecl = complexNode.Node;
-                    var className = typeDecl.Identifier.ValueText;
-                    var metadata = metadataList.FirstOrDefault(m => m.ToClass == className);
-                    if (metadata != null)
+        IncrementalValueProvider<ImmutableArray<GeneratedSource>> Register(string name, bool generic, bool mapped)
+        {
+            var outputs = context.SyntaxProvider.ForAttributeWithMetadataName(name,
+                static (node, _) => node is TypeDeclarationSyntax type &&
+                    type.Modifiers.Any(SyntaxKind.PartialKeyword) && !type.Modifiers.Any(SyntaxKind.AbstractKeyword),
+                    (ctx, ct) =>
                     {
-                        metadata.IsComplex = true;
-                        int maxLevel = 2;
-                        var attributeData = complexNode.AttributeData;
-                        if (attributeData.ConstructorArguments.Length > 0 &&
-                            attributeData.ConstructorArguments[0].Value is int maxLevelValue)
-                        {
-                            maxLevel = maxLevelValue;
-                        }
-                        metadata.MaxNestingLevel = maxLevel;
-                    }
-                }
-
-                GenSource(compilation, ctx, metadataList);
+                        ct.ThrowIfCancellationRequested();
+                        var metadata = GetMeta(ctx, generic, mapped);
+                        return Generate(ctx.SemanticModel.Compilation, metadata).ToImmutableArray();
+                    })
+                .SelectMany(static (items, _) => items);
+            var primary = outputs.Where(static item => !item.Nested)
+                .WithTrackingName("AutoDto.Source");
+            context.RegisterSourceOutput(primary, static (spc, item) =>
+            {
+                if (item.Source != null) GeneratedSource.Emit(spc, item.Source);
+                else spc.ReportDiagnostic(Diagnostic.Create(GenerationError, Location.None, item.Error));
             });
+            return outputs.Where(static item => item.Nested)
+                .Select(static (item, _) => item.Source!).Collect();
+        }
     }
 
-    /// <summary>
-    /// 从普通AutoDto或泛型AutoDto属性中提取元数据
-    /// </summary>
-    /// <param name="nodes">语法节点集合</param>
-    /// <param name="compilation">编译上下文</param>
-    /// <param name="isGeneric">是否为泛型属性</param>
-    /// <param name="isGenericWithMapper">是否为带Mapper的泛型属性</param>
-    /// <returns>AutoDto元数据列表</returns>
-    private static List<AutoDtoMetadata> GetMeta(ImmutableArray<GeneratorAttributeSyntaxContext> nodes, Compilation compilation, bool isGeneric, bool isGenericWithMapper)
+    private static readonly DiagnosticDescriptor GenerationError = new(
+        "GEN099", "AutoDto生成器发生异常", "{0}", "AutoDto", DiagnosticSeverity.Error, true);
+
+    private static AutoDtoMetadata? GetMeta(GeneratorAttributeSyntaxContext syntaxContext, bool isGeneric, bool isGenericWithMapper)
     {
-        List<AutoDtoMetadata> retn = [];
-        if (nodes.Length == 0) return retn;
+        var node = (TypeDeclarationSyntax)syntaxContext.TargetNode;
+        var semanticModel = syntaxContext.SemanticModel;
+        var isRecord = syntaxContext.TargetNode is RecordDeclarationSyntax;
 
-        foreach (var syntaxContext in nodes.AsEnumerable())
+        AttributeSyntax? attributeSyntax = null;
+        foreach (var attr in node.AttributeLists.AsEnumerable())
         {
-            var node = (TypeDeclarationSyntax)syntaxContext.TargetNode;
-            var semanticModel = syntaxContext.SemanticModel;
-            var isRecord = syntaxContext.TargetNode is RecordDeclarationSyntax;
-
-            AttributeSyntax? attributeSyntax = null;
-            foreach (var attr in node.AttributeLists.AsEnumerable())
+            foreach (var a in attr.Attributes)
             {
-                foreach (var a in attr.Attributes)
+                var attrName = a.Name.ToString();
+                if (isGenericWithMapper)
                 {
-                    var attrName = a.Name.ToString();
-                    if (isGenericWithMapper)
+                    if (attrName.IndexOf("AutoDtoWithMapper", StringComparison.Ordinal) == 0)
                     {
-                        if (attrName.IndexOf("AutoDtoWithMapper", StringComparison.Ordinal) == 0)
-                        {
-                            attributeSyntax = a; break;
-                        }
-                    }
-                    else if (isGeneric)
-                    {
-                        if (attrName.IndexOf(AttributeValueMetadataNameDto, StringComparison.Ordinal) == 0 && !attrName.StartsWith("AutoDtoWithMapper", StringComparison.Ordinal))
-                        { attributeSyntax = a; break; }
-                    }
-                    else
-                    {
-                        if (attrName == AttributeValueMetadataNameDto)
-                        { attributeSyntax = a; break; }
+                        attributeSyntax = a; break;
                     }
                 }
-                if (attributeSyntax != null) break;
-            }
-
-            if (attributeSyntax == null) continue;
-
-            var entityInfo = ExtractEntityInfo(attributeSyntax, semanticModel, isGeneric || isGenericWithMapper);
-            if (entityInfo == null || string.IsNullOrEmpty(entityInfo.EntityName)) continue;
-
-            var rootNamespace = GetRootNamespace(node);
-
-            // 忽略属性与静态Mapper解析
-            HashSet<string> escapes;
-            INamedTypeSymbol? mapperTypeSymbol = null;
-            if (isGenericWithMapper)
-            {
-                escapes = [];
-                if (attributeSyntax.ArgumentList != null)
+                else if (isGeneric)
                 {
-                    foreach (var arg in attributeSyntax.ArgumentList.Arguments)
-                    {
-                        // 识别命名参数 mapper: typeof(Xxx)
-                        var isMapperNamed = arg.NameEquals?.Name.Identifier.Text == "mapper" || arg.NameColon?.Name.Identifier.Text == "mapper";
-
-                        if (arg.Expression is TypeOfExpressionSyntax typeOfExpr)
-                        {
-                            var typeInfo = semanticModel.GetTypeInfo(typeOfExpr.Type);
-                            var typeSymbol = typeInfo.Type as INamedTypeSymbol;
-                            if (mapperTypeSymbol == null && (isMapperNamed || !escapes.Any()))
-                            {
-                                // 这里默认第一个 typeof 当作 mapper (若未显式命名)
-                                mapperTypeSymbol = typeSymbol;
-                                continue;
-                            }
-                        }
-                        // 其余按忽略属性处理
-                        if (arg.Expression.IsKind(SyntaxKind.InvocationExpression))
-                        {
-                            var name = (arg.Expression as InvocationExpressionSyntax)!.ArgumentList.DescendantNodes().First().ToString();
-                            escapes.Add(name.Split(['.'], StringSplitOptions.RemoveEmptyEntries).Last());
-                        }
-                        else if (arg.Expression.IsKind(SyntaxKind.StringLiteralExpression))
-                        {
-                            var name = (arg.Expression as LiteralExpressionSyntax)!.Token.ValueText;
-                            escapes.Add(name);
-                        }
-                        else if (arg.Expression.IsKind(SyntaxKind.IdentifierName))
-                        {
-                            var name = (arg.Expression as IdentifierNameSyntax)!.Identifier.ValueText;
-                            escapes.Add(name);
-                        }
-                    }
+                    if (attrName.IndexOf(AttributeValueMetadataNameDto, StringComparison.Ordinal) == 0 && !attrName.StartsWith("AutoDtoWithMapper", StringComparison.Ordinal))
+                    { attributeSyntax = a; break; }
+                }
+                else
+                {
+                    if (attrName == AttributeValueMetadataNameDto)
+                    { attributeSyntax = a; break; }
                 }
             }
-            else
-            {
-                escapes = GetEscapeProperties(attributeSyntax, isGeneric);
-            }
-
-            var metadata = new AutoDtoMetadata(entityInfo.EntityName, node.Identifier.ValueText, escapes)
-            {
-                IsRecord = isRecord,
-                RootNamespace = rootNamespace,
-                IsComplex = false,
-                EntityTypeSymbol = entityInfo.EntityTypeSymbol,
-                StaticMapperTypeSymbol = mapperTypeSymbol,
-            };
-
-            retn.Add(metadata);
+            if (attributeSyntax != null) break;
         }
 
-        return retn;
+        if (attributeSyntax == null) return null;
+
+        var entityInfo = ExtractEntityInfo(attributeSyntax, semanticModel, isGeneric || isGenericWithMapper);
+        if (entityInfo == null || string.IsNullOrEmpty(entityInfo.EntityName)) return null;
+
+        var rootNamespace = GetNamespace(syntaxContext.TargetSymbol);
+
+        // 忽略属性与静态Mapper解析
+        HashSet<string> escapes;
+        INamedTypeSymbol? mapperTypeSymbol = null;
+        if (isGenericWithMapper)
+        {
+            escapes = [];
+            if (attributeSyntax.ArgumentList != null)
+            {
+                foreach (var arg in attributeSyntax.ArgumentList.Arguments)
+                {
+                    // 识别命名参数 mapper: typeof(Xxx)
+                    var isMapperNamed = arg.NameEquals?.Name.Identifier.Text == "mapper" || arg.NameColon?.Name.Identifier.Text == "mapper";
+
+                    if (arg.Expression is TypeOfExpressionSyntax typeOfExpr)
+                    {
+                        var typeInfo = semanticModel.GetTypeInfo(typeOfExpr.Type);
+                        var typeSymbol = typeInfo.Type as INamedTypeSymbol;
+                        if (mapperTypeSymbol == null && (isMapperNamed || !escapes.Any()))
+                        {
+                            // 这里默认第一个 typeof 当作 mapper (若未显式命名)
+                            mapperTypeSymbol = typeSymbol;
+                            continue;
+                        }
+                    }
+                    // 其余按忽略属性处理
+                    if (arg.Expression.IsKind(SyntaxKind.InvocationExpression))
+                    {
+                        var name = (arg.Expression as InvocationExpressionSyntax)!.ArgumentList.DescendantNodes().First().ToString();
+                        escapes.Add(name.Split(['.'], StringSplitOptions.RemoveEmptyEntries).Last());
+                    }
+                    else if (arg.Expression.IsKind(SyntaxKind.StringLiteralExpression))
+                    {
+                        var name = (arg.Expression as LiteralExpressionSyntax)!.Token.ValueText;
+                        escapes.Add(name);
+                    }
+                    else if (arg.Expression.IsKind(SyntaxKind.IdentifierName))
+                    {
+                        var name = (arg.Expression as IdentifierNameSyntax)!.Identifier.ValueText;
+                        escapes.Add(name);
+                    }
+                }
+            }
+        }
+        else
+        {
+            escapes = GetEscapeProperties(attributeSyntax, isGeneric);
+        }
+
+        var metadata = new AutoDtoMetadata(entityInfo.EntityName, node.Identifier.ValueText, escapes)
+        {
+            IsRecord = isRecord,
+            RootNamespace = rootNamespace,
+            IsComplex = false,
+            EntityTypeSymbol = entityInfo.EntityTypeSymbol,
+            StaticMapperTypeSymbol = mapperTypeSymbol,
+        };
+
+        var complex = syntaxContext.TargetSymbol.GetAttributes().FirstOrDefault(
+            attr => attr.AttributeClass?.ToDisplayString() == AutoDtoComplexAttributeName);
+        if (complex != null)
+        {
+            metadata.IsComplex = true;
+            metadata.MaxNestingLevel = complex.ConstructorArguments.FirstOrDefault().Value is int level ? level : 2;
+        }
+        return metadata;
     }
 
     private record EntityInfo(string EntityName, ITypeSymbol? EntityTypeSymbol);
@@ -307,19 +241,19 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
     /// <summary>
     /// 获取根命名空间
     /// </summary>
-    private static string GetRootNamespace(TypeDeclarationSyntax node)
-    {
-        // 获取文件范围的命名空间
-        var filescopeNamespace = node.AncestorsAndSelf().OfType<FileScopedNamespaceDeclarationSyntax>().FirstOrDefault();
+    private static string GetNamespace(ISymbol symbol) =>
+        symbol.ContainingNamespace.IsGlobalNamespace ? string.Empty : symbol.ContainingNamespace.ToDisplayString();
 
-        if (filescopeNamespace != null)
+    private static string WrapNamespace(string? ns, string body, IEnumerable<string> imports, HashSet<string> fileImports)
+    {
+        if (string.IsNullOrEmpty(ns))
         {
-            return filescopeNamespace.Name.ToString();
+            // 全局命名空间的 using 必须位于所有类型声明之前。
+            fileImports.UnionWith(imports);
+            return body;
         }
-        else
-        {
-            return node.AncestorsAndSelf().OfType<NamespaceDeclarationSyntax>().Single().Name.ToString();
-        }
+        var usings = string.Join("\n", imports.Select(name => $"using {name};"));
+        return $"namespace {ns}\n{{\n{usings}\n{body}\n}}";
     }
 
     /// <summary>
@@ -451,7 +385,7 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
         {
             // 优先选择相同命名空间下的DTO
             var sameNamespaceDto = dtoSymbols.FirstOrDefault(s =>
-                s.ContainingNamespace.ToDisplayString() == currentNamespace);
+                GetNamespace(s) == currentNamespace);
 
             if (sameNamespaceDto != null)
             {
@@ -573,87 +507,49 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
         return false;
     }
 
-    /// <summary>
-    /// 生成源代码
-    /// </summary>
-    private static void GenSource(Compilation compilation, SourceProductionContext context, IEnumerable<AutoDtoMetadata> metadatas)
+    private static List<DtoOutput> Generate(Compilation compilation, AutoDtoMetadata? root)
     {
-        if (!metadatas.Any()) return;
-
-        // 新增: 检测是否支持可空引用类型 (C# 8 +)
-        var parseOptions = compilation.SyntaxTrees.Select(t => t.Options).OfType<CSharpParseOptions>().FirstOrDefault();
-        bool supportsNullable = parseOptions != null && parseOptions.LanguageVersion >= LanguageVersion.CSharp8;
-
-        // 记录需要生成的嵌套DTO类型
+        var outputs = new List<DtoOutput>();
+        if (root?.EntityTypeSymbol == null) return outputs;
+        var supportsNullable = ((CSharpCompilation)compilation).LanguageVersion >= LanguageVersion.CSharp8;
         Dictionary<string, AutoDtoMetadata> nestedDtoTypesToGenerate = new();
-
-        // 第一次遍历：处理所有的主DTO元数据，收集需要生成的嵌套DTO
-        foreach (var metadata in metadatas)
+        try
         {
-#pragma warning disable CA1031 // 不捕获常规异常类型
-            try
-            {
-                // 使用保存的类型符号
-                var symbol = metadata.EntityTypeSymbol;
-
-                if (symbol != null)
-                {
-                    // 递归处理所有属性 - 仅当IsComplex为true时才处理嵌套级别
-                    int maxNestingLevel = metadata.IsComplex ? metadata.MaxNestingLevel : 1;
-                    ProcessTypeProperties(compilation, symbol, metadata.RootNamespace!, 0, maxNestingLevel, metadata.IsComplex, nestedDtoTypesToGenerate);
-                }
-            }
-            catch (Exception ex)
-            {
-                context.ReportDiagnostic(Diagnostic.Create(
-                    new DiagnosticDescriptor(
-                        "GEN099",
-                        "AutoDto生成器发生异常",
-                        $"AutoDto第一阶段处理 {metadata.FromClass} 时发生异常: {ex.Message}",
-                        "AutoDto",
-                        DiagnosticSeverity.Error,
-                        true),
-                    Location.None));
-            }
-#pragma warning restore CA1031 // 不捕获常规异常类型
+            if (root.IsComplex)
+                ProcessTypeProperties(compilation, root.EntityTypeSymbol, root.RootNamespace!, 0,
+                    root.MaxNestingLevel, true, nestedDtoTypesToGenerate);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            outputs.Add(new DtoOutput(null, false, $"AutoDto第一阶段处理 {root.FromClass} 时发生异常: {ex.Message}"));
+            return outputs;
         }
 
-        // 合并所有需要生成的DTO元数据
-        var allMetadatas = new List<AutoDtoMetadata>(metadatas);
-        allMetadatas.AddRange(nestedDtoTypesToGenerate.Values);
-
-        StringBuilder envStringBuilder = new();
-
-        envStringBuilder.AppendLine("// <auto-generated />");
-        envStringBuilder.AppendLine("// author:vipwan@outlook.com 万雅虎");
-        envStringBuilder.AppendLine("// issue:https://github.com/vipwan/Biwen.AutoClassGen/issues");
-        envStringBuilder.AppendLine("// 如果你在使用中遇到问题,请第一时间issue,谢谢!");
-        envStringBuilder.AppendLine("// This file is generated by Biwen.AutoClassGen.AutoDtoSourceGenerator");
-        envStringBuilder.AppendLine();
-        envStringBuilder.AppendLine("using System;");
-        envStringBuilder.AppendLine("using System.Collections.Generic;");
-        envStringBuilder.AppendLine("using System.Text;");
-        envStringBuilder.AppendLine("using System.Threading.Tasks;");
-        envStringBuilder.AppendLine("using System.Linq;");
-        envStringBuilder.AppendLine("using System.ComponentModel;"); // 添加 Description 特性所需命名空间
-        envStringBuilder.AppendLine("using System.ComponentModel.DataAnnotations;"); // 添加 Required 和 StringLength 特性所需命名空间
-        envStringBuilder.AppendLine("#pragma warning disable");
-
+        List<AutoDtoMetadata> allMetadatas = [root, .. nestedDtoTypesToGenerate.Values];
         foreach (var metadata in allMetadatas)
         {
+            StringBuilder envStringBuilder = new();
+
+            envStringBuilder.AppendLine("// <auto-generated />");
+            envStringBuilder.AppendLine("// author:vipwan@outlook.com 万雅虎");
+            envStringBuilder.AppendLine("// issue:https://github.com/vipwan/Biwen.AutoClassGen/issues");
+            envStringBuilder.AppendLine("// 如果你在使用中遇到问题,请第一时间issue,谢谢!");
+            envStringBuilder.AppendLine("// This file is generated by Biwen.AutoClassGen.AutoDtoSourceGenerator");
+            envStringBuilder.AppendLine();
+            envStringBuilder.AppendLine("using System;");
+            envStringBuilder.AppendLine("using System.Collections.Generic;");
+            envStringBuilder.AppendLine("using System.Text;");
+            envStringBuilder.AppendLine("using System.Threading.Tasks;");
+            envStringBuilder.AppendLine("using System.Linq;");
+            envStringBuilder.AppendLine("using System.ComponentModel;"); // 添加 Description 特性所需命名空间
+            envStringBuilder.AppendLine("using System.ComponentModel.DataAnnotations;"); // 添加 Required 和 StringLength 特性所需命名空间
+            envStringBuilder.AppendLine("#pragma warning disable");
+            var importPosition = envStringBuilder.Length;
+            var fileImports = new HashSet<string>();
+
 #pragma warning disable CA1031 // 不捕获常规异常类型
             try
             {
-                var sb = new StringBuilder();
-                sb.AppendLine();
-                sb.AppendLine($"//generate {metadata.FromClass}-{metadata.ToClass}");
-                sb.AppendLine();
-                sb.AppendLine("namespace $ni");
-                sb.AppendLine("{");
-                sb.AppendLine("$namespace");
-                sb.AppendLine("$classes");
-                sb.AppendLine("}");
-                // sb.AppendLine("#pragma warning restore");
                 string classTemp = $"public partial $isRecord $className  {{ $body }}";
                 classTemp = classTemp.Replace("$isRecord", metadata.IsRecord ? "record class" : "class");
                 {
@@ -679,23 +575,10 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
                     // 生成属性
                     void GenProperty(ITypeSymbol @type, bool isBaseType = false, int currentNestingLevel = 0, bool shouldGenerateProperty = true)
                     {
-                        var fullNameSpace = @type.ContainingNamespace.ToDisplayString();
-                        // 命名空间
-                        if (!namespaces.Contains(fullNameSpace))
+                        var fullNameSpace = GetNamespace(@type);
+                        if (fullNameSpace.Length > 0 && !namespaces.Contains(fullNameSpace))
                         {
                             namespaces.Add(fullNameSpace);
-                        }
-
-                        // 确保添加System.ComponentModel命名空间
-                        if (!namespaces.Contains("System.ComponentModel"))
-                        {
-                            namespaces.Add("System.ComponentModel");
-                        }
-
-                        // 确保添加System.ComponentModel.DataAnnotations命名空间
-                        if (!namespaces.Contains("System.ComponentModel.DataAnnotations"))
-                        {
-                            namespaces.Add("System.ComponentModel.DataAnnotations");
                         }
 
                         @type.GetMembers().OfType<IPropertySymbol>().ToList().ForEach(prop =>
@@ -834,9 +717,9 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
                                                 }
 
                                                 // 确保引用了所需的命名空间
-                                                if (dtoSymbol != null && !namespaces.Contains(dtoSymbol.ContainingNamespace.ToDisplayString()))
+                                                if (dtoSymbol != null && !dtoSymbol.ContainingNamespace.IsGlobalNamespace && !namespaces.Contains(GetNamespace(dtoSymbol)))
                                                 {
-                                                    namespaces.Add(dtoSymbol.ContainingNamespace.ToDisplayString());
+                                                    namespaces.Add(GetNamespace(dtoSymbol));
                                                 }
                                             }
 
@@ -1005,13 +888,7 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
                     // append:
                     bodyBuilder.AppendLine(rawClass);
 
-                    string rawNamespace = string.Empty;
-                    namespaces.ForEach(ns => rawNamespace += $"using {ns};\r\n");
-
-                    var source = sb.ToString();
-                    source = source.Replace("$namespace", rawNamespace);
-                    source = source.Replace("$classes", bodyBuilder.ToString());
-                    source = source.Replace("$ni", metadata.RootNamespace);
+                    var source = WrapNamespace(metadata.RootNamespace, bodyBuilder.ToString(), namespaces, fileImports);
 
                     // 为嵌套对象生成特殊的映射代码
                     // 例如，对于 Person.Address.Street，生成 Street = model.Address?.Street
@@ -1079,17 +956,13 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
                         // 验证静态Mapper是否与当前DTO兼容
                         if (IsCompatibleStaticMapper(metadata.StaticMapperTypeSymbol, metadata.EntityTypeSymbol, metadata.ToClass))
                         {
-                            var mapperNs = metadata.StaticMapperTypeSymbol.ContainingNamespace?.ToDisplayString();
-                            if (!string.IsNullOrEmpty(mapperNs) && !source.Contains($"using {mapperNs};"))
-                            {
-                                source = source.Replace("$namespace", $"using {mapperNs};\r\n" + "$namespace");
-                            }
                             staticMapperCall = $"{metadata.StaticMapperTypeSymbol.ToDisplayString()}.Map(model, retn);";
                         }
                     }
 
-                    var mapperSource = MapperTemplate.Replace("$namespace", namespaces.Count > 0 ? namespaces.First() : metadata.RootNamespace);
-                    mapperSource = mapperSource.Replace("$ns", metadata.RootNamespace);
+                    string[] dtoImports = string.IsNullOrEmpty(metadata.RootNamespace) ? [] : [metadata.RootNamespace!];
+                    var mapperSource = WrapNamespace(GetNamespace(symbol), MapperTemplate, dtoImports, fileImports);
+
                     mapperSource = mapperSource.Replace("$baseclass", metadata.FromClass);
                     mapperSource = mapperSource.Replace("$dtoclass", className);
                     mapperSource = mapperSource.Replace("$body", finalMapperBodyBuilder.ToString());
@@ -1099,28 +972,20 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
                     source = $"{source}\r\n{mapperSource}";
                     envStringBuilder.AppendLine(source);
                 }
+                foreach (var ns in fileImports.OrderBy(name => name, StringComparer.Ordinal))
+                    envStringBuilder.Insert(importPosition, $"using {ns};\n");
+                envStringBuilder.AppendLine("#pragma warning restore");
+                var name = string.IsNullOrEmpty(metadata.RootNamespace) ? metadata.ToClass : $"{metadata.RootNamespace}.{metadata.ToClass}";
+                var hint = $"Biwen.AutoClassGenDto.{name}.g.cs";
+                outputs.Add(new DtoOutput(new GeneratedSource(hint, envStringBuilder.ToString()), metadata != root));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // 报告诊断
-                context.ReportDiagnostic(Diagnostic.Create(
-                    new DiagnosticDescriptor(
-                        "GEN099",
-                        "AutoDto生成器发生异常",
-                        $"AutoDto生成器处理 {metadata.FromClass} 时发生异常: {ex.Message}",
-                        "AutoDto",
-                        DiagnosticSeverity.Error,
-                        true),
-                    Location.None));
+                outputs.Add(new DtoOutput(null, false, $"AutoDto生成器处理 {metadata.FromClass} 时发生异常: {ex.Message}"));
             }
-#pragma warning restore CA1031 // 不捕获常规异常类型
+#pragma warning restore CA1031
         }
-
-        envStringBuilder.AppendLine("#pragma warning restore");
-        var envSource = envStringBuilder.ToString();
-        // format:
-        envSource = envSource.FormatContent();
-        context.AddSource($"Biwen.AutoClassGenDto.g.cs", SourceText.From(envSource, Encoding.UTF8));
+        return outputs;
     }
 
     private static bool IsCompatibleStaticMapper(INamedTypeSymbol mapperType, ITypeSymbol? fromSymbol, string targetDtoName)
@@ -1231,10 +1096,7 @@ public class AutoDtoSourceGenerator : IIncrementalGenerator
 
     #region Template
     private const string MapperTemplate = @"
-namespace $namespace
-{
-    using System.Linq;
-    using $ns;
+
     public static partial class $baseclassTo$dtoclassExtentions
     {
         /// <summary>
@@ -1290,7 +1152,7 @@ namespace $namespace
             return retn;
         }
     }
-}
+
 ";
     #endregion
 }

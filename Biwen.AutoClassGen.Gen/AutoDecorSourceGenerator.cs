@@ -12,229 +12,47 @@ namespace Biwen.AutoClassGen;
 [Generator]
 public class AutoDecorSourceGenerator : IIncrementalGenerator
 {
-    private const string AttributeMetadataNameDecor = "Biwen.AutoClassGen.Attributes.AutoDecorAttribute";
-
-    private const string GenericAutoDecorAttributeName = "Biwen.AutoClassGen.Attributes.AutoDecorAttribute`1";
-
-    #region DecorFor
-
-    private const string AutoDecorForAttrbuteName = "AutoDecorFor";
-    //private const string AttributeMetadataNameDecorFor = "Biwen.AutoClassGen.Attributes.AutoDecorForAttribute";
-    //private const string GenericAutoDecorForAttributeName = "Biwen.AutoClassGen.Attributes.AutoDecorForAttribute`1";
-    #endregion
-
+    private sealed record Registration(string Service, string Decorator);
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
-        #region AutoDecorAttribute
+        // AddAutoDecor 只有一个入口，汇总前先提取可按值比较的注册项。
+        IncrementalValueProvider<ImmutableArray<Registration>> Registrations(string name, bool reverse) =>
+            context.SyntaxProvider.ForAttributeWithMetadataName(
+                "Biwen.AutoClassGen.Attributes." + name,
+                (node, _) => !reverse || (node is ClassDeclarationSyntax cds && !cds.Modifiers.Any(SyntaxKind.AbstractKeyword)),
+                (ctx, _) => GetRegistrations(ctx, reverse).ToImmutableArray())
+            .SelectMany(static (items, _) => items)
+            .WithTrackingName("AutoDecor.Registration")
+            .Collect();
 
-        var nodesDecor = context.SyntaxProvider.ForAttributeWithMetadataName(
-                           AttributeMetadataNameDecor,
-                           (context, _) => true,
-                           (syntaxContext, _) => syntaxContext.TargetSymbol).Collect();
-
-        var nodesDecorG = context.SyntaxProvider.ForAttributeWithMetadataName(
-               GenericAutoDecorAttributeName,
-               (context, _) => true,
-               (syntaxContext, _) => syntaxContext.TargetSymbol).Collect();
-
-        var forNode = context.SyntaxProvider.CreateSyntaxProvider((node, _) =>
+        var direct = Registrations("AutoDecorAttribute", false).Combine(Registrations("AutoDecorAttribute`1", false));
+        var reverse = Registrations("AutoDecorForAttribute", true).Combine(Registrations("AutoDecorForAttribute`1", true));
+        context.RegisterSourceOutput(direct.Combine(reverse), static (spc, input) =>
         {
-            if (!IsNotAbstractClass(node))
-                return false;
-            //包含AutoDecorForAttribute的类
-            if (node is ClassDeclarationSyntax cds)
-            {
-                return cds.AttributeLists.Any(x =>
-                x.Attributes.Any(x => x.Name.ToFullString() == AutoDecorForAttrbuteName));
-            }
-            return false;
-        }, (ctx, _) => ctx.Node).Collect();
-
-        var forNodeG = context.SyntaxProvider.CreateSyntaxProvider((node, _) =>
-        {
-            if (!IsNotAbstractClass(node))
-                return false;
-            //包含AutoDecorForAttribute的类
-            if (node is ClassDeclarationSyntax cds)
-            {
-                //当前是泛型特性
-                return cds.AttributeLists.Any(x =>
-                x.Attributes.Any(x =>
-                x.Name is GenericNameSyntax &&
-                x.Name.ToFullString().StartsWith(AutoDecorForAttrbuteName, StringComparison.Ordinal)
-                ));
-            }
-            return false;
-        }, (ctx, _) => ctx.Node).Collect();
-
-        var compilationAndTypesDecor = context.CompilationProvider
-            .Combine(nodesDecor)
-            .Combine(nodesDecorG)
-            .Combine(forNode)
-            .Combine(forNodeG);
-
-        context.RegisterSourceOutput(compilationAndTypesDecor,
-            static (spc, source) =>
-
-            HandleAnnotatedNodesDecor(
-                source.Left.Left.Left.Left,
-                source.Left.Left.Left.Right,
-                source.Left.Left.Right,
-                source.Left.Right,
-                source.Right,
-                spc));
-
-        #endregion
+            var (direct, reverse) = input;
+            Generate(spc, [.. direct.Left, .. direct.Right, .. reverse.Left, .. reverse.Right]);
+        });
     }
 
-    /// <summary>
-    /// SyntaxNode是类,且不是抽象类
-    /// </summary>
-    /// <param name="node"></param>
-    /// <returns></returns>
-    private static bool IsNotAbstractClass(SyntaxNode node)
+    private static IEnumerable<Registration> GetRegistrations(GeneratorAttributeSyntaxContext ctx, bool reverse)
     {
-        return node is ClassDeclarationSyntax cds && !cds.Modifiers.Any(SyntaxKind.AbstractKeyword);
+        var target = ctx.TargetSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        foreach (var attribute in ctx.Attributes)
+        {
+            var other = attribute.AttributeClass?.TypeArguments.FirstOrDefault()
+                ?? attribute.ConstructorArguments.FirstOrDefault().Value as ITypeSymbol;
+            if (other == null) continue;
+            var name = other.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            yield return reverse ? new Registration(name, target) : new Registration(target, name);
+        }
     }
 
-    private static void HandleAnnotatedNodesDecor(
-        Compilation compilation,
-        ImmutableArray<ISymbol> nodes,
-        ImmutableArray<ISymbol> nodes2,
-        ImmutableArray<SyntaxNode> nodes3,//for
-        ImmutableArray<SyntaxNode> nodes4,//forG
-
-        SourceProductionContext context)
+    private static void Generate(SourceProductionContext context, Registration[] registrations)
     {
-        if ((nodes.Length + nodes2.Length + nodes3.Length + nodes4.Length) == 0) return;
-
-        IList<KeyValuePair<string, string>> ofImpls = [];
-        // (普通特性)获取所有实现类
-        foreach (var node in nodes)
-        {
-            var tName = node.OriginalDefinition.ToDisplayString();
-            foreach (var item in node.GetAttributes().Where(x => x.AttributeClass?.MetadataName == "AutoDecorAttribute"))
-            {
-                var attributeSyntax = item?.ApplicationSyntaxReference?.GetSyntax() as AttributeSyntax;
-
-                if (attributeSyntax?.ArgumentList?.Arguments[0].Expression is TypeOfExpressionSyntax implNameSyntax)
-                {
-                    var implNameStr = implNameSyntax.Type.ToString();
-                    var symbol = compilation.GetSymbolsWithName(implNameStr, SymbolFilter.Type);
-
-                    if (symbol?.Any() is true)
-                    {
-                        var implName = symbol.First().ToDisplayString();
-                        implNameStr = implName;
-
-                        ofImpls.Add(new KeyValuePair<string, string>(tName, implName));
-                    }
-                }
-            }
-        }
-        // (泛型特性)获取所有实现类
-        foreach (var node in nodes2)
-        {
-            var tName = node.OriginalDefinition.ToDisplayString();
-            foreach (var item in node.GetAttributes().Where(x => x.AttributeClass?.MetadataName == "AutoDecorAttribute`1"))
-            {
-                var attributeSyntax = item?.ApplicationSyntaxReference?.GetSyntax() as AttributeSyntax;
-
-                if (attributeSyntax?.Name is GenericNameSyntax genericNameSyntax)
-                {
-                    var implNameStr = genericNameSyntax.TypeArgumentList.Arguments[0].ToString();
-                    var symbol = compilation.GetSymbolsWithName(genericNameSyntax.TypeArgumentList.Arguments[0].ToString(), SymbolFilter.Type);
-
-                    if (symbol?.Any() is true)
-                    {
-                        var implName = symbol.First().ToDisplayString();
-                        implNameStr = implName;
-
-                        ofImpls.Add(new KeyValuePair<string, string>(tName, implName));
-                    }
-                }
-            }
-        }
-
-        //for:
-        // (普通特性)获取所有实现类
-        foreach (var node in nodes3)
-        {
-            if (node is ClassDeclarationSyntax cds)
-            {
-                //查找特性DecorForAttribute:
-                var attrList = cds.AttributeLists.First(
-                    x =>
-                    x.Attributes.Any(
-                        x =>
-                        x.Name is not GenericNameSyntax &&
-                        x.Name.ToFullString() == AutoDecorForAttrbuteName));
-
-                var attr = attrList.Attributes.First(x =>
-                x.Name is not GenericNameSyntax &&
-                x.Name.ToFullString() == AutoDecorForAttrbuteName);
-
-                if (attr.ArgumentList!.Arguments[0].Expression is not TypeOfExpressionSyntax attributeSyntax)
-                    continue;
-
-                var tImpl = compilation.GetSymbolsWithName(cds.Identifier.ValueText, SymbolFilter.Type).FirstOrDefault()?.ToDisplayString();
-
-                if (string.IsNullOrEmpty(tImpl))
-                    continue;
-
-                var implNameStr = attributeSyntax!.Type.ToString();
-                var symbol = compilation.GetSymbolsWithName(implNameStr, SymbolFilter.Type);
-                if (symbol?.Any() is true)
-                {
-                    var forName = symbol.First().ToDisplayString();
-                    //for是相反的:
-                    ofImpls.Add(new KeyValuePair<string, string>(forName, tImpl!));
-                }
-            }
-        }
-        // (泛型特性)获取所有实现类
-        foreach (var node in nodes4)
-        {
-            if (node is ClassDeclarationSyntax cds)
-            {
-                //查找特性DecorForAttribute:
-                var attrList = cds.AttributeLists.First(
-                    x =>
-                    x.Attributes.Any(
-                        x =>
-                        x.Name is GenericNameSyntax &&
-                        x.Name.ToFullString().StartsWith(AutoDecorForAttrbuteName, StringComparison.Ordinal)));
-
-                var attr = attrList.Attributes.First(x =>
-                x.Name is GenericNameSyntax &&
-                x.Name.ToFullString().StartsWith(AutoDecorForAttrbuteName, StringComparison.Ordinal));
-
-                var attrSyntax = attr.Name as GenericNameSyntax;
-
-                var forNameStr = (attrSyntax!.TypeArgumentList.Arguments[0] as IdentifierNameSyntax)!.Identifier.ValueText;
-
-                var tImpl = compilation.GetSymbolsWithName(cds.Identifier.ValueText, SymbolFilter.Type).FirstOrDefault()?.ToDisplayString();
-                if (string.IsNullOrEmpty(tImpl))
-                    continue;
-
-                var symbol = compilation.GetSymbolsWithName(forNameStr, SymbolFilter.Type);
-                if (symbol?.Any() is true)
-                {
-                    var forName = symbol.First().ToDisplayString();
-                    //for是相反的:
-                    ofImpls.Add(new KeyValuePair<string, string>(forName, tImpl!));
-                }
-            }
-        }
-
-        if (ofImpls.Count == 0)
-        {
-            return;
-        }
-
-        //去除重复的Key,只保留最后一项:
-        ofImpls = [.. ofImpls.GroupBy(x => x.Key).ToDictionary(x => x.Key, x => x.Last().Value)];
+        if (registrations.Length == 0) return;
+        // 同一服务保留最后一项，优先级与原来的四组注册顺序一致。
+        var effective = registrations.GroupBy(x => x.Service).Select(group => group.Last());
 
         StringBuilder envStringBuilder = new();
         envStringBuilder.AppendLine("// <auto-generated />");
@@ -261,9 +79,9 @@ public class AutoDecorSourceGenerator : IIncrementalGenerator
         envStringBuilder.AppendLine("public static IServiceCollection AddAutoDecor(this IServiceCollection services)");
         envStringBuilder.AppendLine("{");
         // decor
-        foreach (var item in ofImpls.Distinct())
+        foreach (var item in effective)
         {
-            envStringBuilder.AppendLine($"services.Decorate<{item.Key}, {item.Value}>();");
+            envStringBuilder.AppendLine($"services.Decorate<{item.Service}, {item.Decorator}>();");
         }
         envStringBuilder.AppendLine("return services;");
         envStringBuilder.AppendLine("}");

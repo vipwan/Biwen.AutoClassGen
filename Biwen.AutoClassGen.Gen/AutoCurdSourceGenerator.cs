@@ -12,131 +12,55 @@ internal class AutoCurdSourceGenerator : IIncrementalGenerator
 {
     private const string GenericAutoCurdAttributeName = "Biwen.AutoClassGen.Attributes.AutoCurdAttribute`1";
     private const string NonGenericAutoCurdAttributeName = "Biwen.AutoClassGen.Attributes.AutoCurdAttribute";
-    private const string AttributeValueName = "AutoCurd";
+
+    private sealed record EntityInfo(string EntityName, string EntityNamespace, string DbContextName,
+        string ServiceNamespace, bool UseFileScoped);
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
-        // 支持泛型形式和非泛型 typeof(...) 形式
-        var nodesGeneric = context.SyntaxProvider.ForAttributeWithMetadataName(
-            GenericAutoCurdAttributeName,
-            predicate: (node, ct) => node is TypeDeclarationSyntax,
-            transform: (ctx, ct) => ctx).Collect();
+        Register(GenericAutoCurdAttributeName);
+        Register(NonGenericAutoCurdAttributeName);
 
-        var nodesNonGeneric = context.SyntaxProvider.ForAttributeWithMetadataName(
-            NonGenericAutoCurdAttributeName,
-            predicate: (node, ct) => node is TypeDeclarationSyntax,
-            transform: (ctx, ct) => ctx).Collect();
-
-        var join = nodesGeneric.Combine(nodesNonGeneric);
-        var comp = context.CompilationProvider.Combine(join);
-
-        context.RegisterSourceOutput(comp, (spc, items) =>
+        void Register(string attributeName)
         {
-            var compilation = items.Left;
-            var nodesPair = items.Right; // Left: nodesGeneric, Right: nodesNonGeneric
-            var nodesG = nodesPair.Left;
-            var nodesN = nodesPair.Right;
-
-            if (nodesG.IsDefaultOrEmpty && nodesN.IsDefaultOrEmpty) return;
-
-            // Track generated entities to avoid duplicates in case of mixed attributes
-            var generated = new HashSet<string>();
-
-            void ProcessAttrContext(GeneratorAttributeSyntaxContext attrContext, bool isGenericProvider)
-            {
-                if (attrContext.TargetNode is not TypeDeclarationSyntax node) return;
-
-                // Find the specific AutoCurd attribute syntax instance on this node that matches provider type
-                AttributeSyntax? matchingAttr = null;
-                foreach (var al in node.AttributeLists)
-                {
-                    foreach (var a in al.Attributes)
-                    {
-                        var name = a.Name.ToString();
-                        if (name.IndexOf(AttributeValueName, System.StringComparison.Ordinal) < 0) continue;
-
-                        // Decide if this attribute instance corresponds to generic or non-generic provider
-                        if (isGenericProvider && a.Name is GenericNameSyntax) { matchingAttr = a; break; }
-                        if (!isGenericProvider && !(a.Name is GenericNameSyntax)) { matchingAttr = a; break; }
-                    }
-                    if (matchingAttr != null) break;
-                }
-                if (matchingAttr == null) return;
-
-                var semanticModel = attrContext.SemanticModel;
-
-                // Resolve DbContext symbol from either generic type argument or typeof(...) expression
-                ITypeSymbol? dbContextSymbol = null;
-                if (matchingAttr.Name is GenericNameSyntax gname && gname.TypeArgumentList.Arguments.Count > 0)
-                {
-                    var typeArg = gname.TypeArgumentList.Arguments[0];
-                    var typeInfo = semanticModel.GetTypeInfo(typeArg);
-                    dbContextSymbol = typeInfo.Type;
-                }
-                else if (matchingAttr.ArgumentList != null && matchingAttr.ArgumentList.Arguments.Count > 0)
-                {
-                    // first argument might be typeof(MyDbContext)
-                    var firstExpr = matchingAttr.ArgumentList.Arguments[0].Expression;
-                    if (firstExpr is TypeOfExpressionSyntax tof)
-                    {
-                        var typeInfo = semanticModel.GetTypeInfo(tof.Type);
-                        dbContextSymbol = typeInfo.Type;
-                    }
-                }
-
-                // parse namespace parameter
-                string targetNamespace = string.Empty;
-                if (matchingAttr.ArgumentList != null && matchingAttr.ArgumentList.Arguments.Count > 0)
-                {
-                    // if first arg is typeof, namespace may be second
-                    int idx = 0;
-                    if (matchingAttr.ArgumentList.Arguments[0].Expression is TypeOfExpressionSyntax) idx = 1;
-                    if (matchingAttr.ArgumentList.Arguments.Count > idx)
-                    {
-                        var expr = matchingAttr.ArgumentList.Arguments[idx].Expression;
-                        var constVal = semanticModel.GetConstantValue(expr);
-                        if (constVal.HasValue && constVal.Value is string s)
-                        {
-                            targetNamespace = s;
-                        }
-                        else
-                        {
-                            targetNamespace = expr.ToString().Trim('"');
-                        }
-                    }
-                }
-
-                if (string.IsNullOrEmpty(targetNamespace)) targetNamespace = compilation.AssemblyName ?? "GeneratedServices";
-
-                if (node is not ClassDeclarationSyntax classNode) return;
-                if (semanticModel.GetDeclaredSymbol(classNode) is not INamedTypeSymbol entitySymbol) return;
-
-                var fq = entitySymbol.ToDisplayString();
-                if (generated.Contains(fq)) return;
-                generated.Add(fq);
-
-                GenerateForEntity(spc, compilation, targetNamespace, dbContextSymbol, entitySymbol);
-            }
-
-            foreach (var ctx in nodesG)
-            {
-                ProcessAttrContext(ctx, true);
-            }
-            foreach (var ctx in nodesN)
-            {
-                ProcessAttrContext(ctx, false);
-            }
-        });
+            var entities = context.SyntaxProvider.ForAttributeWithMetadataName(attributeName,
+                static (node, _) => node is ClassDeclarationSyntax,
+                static (ctx, _) => GetEntity(ctx))
+                .Where(static entity => entity != null)
+                .WithTrackingName("AutoCurd.Entity");
+            context.RegisterSourceOutput(entities, static (spc, entity) => GenerateForEntity(spc, entity!));
+        }
     }
 
-    private static void GenerateForEntity(SourceProductionContext context, Compilation compilation, string ns, ITypeSymbol? dbContextSymbol, INamedTypeSymbol entity)
+    private static EntityInfo? GetEntity(GeneratorAttributeSyntaxContext ctx)
     {
-        var entityName = entity.Name;
+        var entity = ctx.TargetSymbol;
+        var attribute = ctx.Attributes[0];
+        var generic = attribute.AttributeClass!.IsGenericType;
+        // 两种特性同时出现时，沿用泛型优先的规则。
+        if (!generic)
+        {
+            var preferred = ctx.SemanticModel.Compilation.GetTypeByMetadataName(GenericAutoCurdAttributeName);
+            foreach (var other in entity.GetAttributes())
+                if (preferred != null && SymbolEqualityComparer.Default.Equals(other.AttributeClass?.OriginalDefinition, preferred))
+                    return null;
+        }
+        var args = attribute.ConstructorArguments;
+        if (args.Length < (generic ? 1 : 2)) return null;
+        var db = generic ? attribute.AttributeClass.TypeArguments[0] : args[0].Value as ITypeSymbol;
+        var ns = args[generic ? 0 : 1].Value as string;
+        return new EntityInfo(entity.Name,
+            entity.ContainingNamespace.IsGlobalNamespace ? "" : entity.ContainingNamespace.ToDisplayString(),
+            db?.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat) ?? "DbContext",
+            string.IsNullOrEmpty(ns) ? ctx.SemanticModel.Compilation.AssemblyName ?? "GeneratedServices" : ns!,
+            ((CSharpParseOptions)ctx.TargetNode.SyntaxTree.Options).LanguageVersion >= LanguageVersion.CSharp10);
+    }
+
+    private static void GenerateForEntity(SourceProductionContext context, EntityInfo entity)
+    {
+        var (entityName, entityNamespace, dbContextTypeName, ns, useFileScoped) = entity;
         var serviceInterfaceName = $"I{entityName}CurdService";
         var serviceClassName = $"{entityName}CurdService";
-        var dbContextTypeName = dbContextSymbol != null ? dbContextSymbol.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat) : "DbContext";
-
-        var entityNamespace = entity.ContainingNamespace.IsGlobalNamespace ? string.Empty : entity.ContainingNamespace.ToDisplayString();
 
         var sb = new StringBuilder();
         sb.AppendLine("// <auto-generated />");
@@ -151,7 +75,6 @@ internal class AutoCurdSourceGenerator : IIncrementalGenerator
         if (!string.IsNullOrEmpty(entityNamespace)) sb.AppendLine($"using {entityNamespace};");
         sb.AppendLine();
 
-        var useFileScoped = (compilation as CSharpCompilation)?.LanguageVersion >= LanguageVersion.CSharp10;
         if (useFileScoped)
         {
             sb.AppendLine($"namespace {ns};");
@@ -275,7 +198,7 @@ internal class AutoCurdSourceGenerator : IIncrementalGenerator
         sb.AppendLine("#pragma warning restore");
 
         var source = sb.ToString().FormatContent();
-        var hintName = $"Biwen.AutoClassGen.Curd.{entityName}.g.cs";
+        var hintName = $"Biwen.AutoClassGen.Curd.{ns}.{entityName}.g.cs";
         context.AddSource(hintName, SourceText.From(source, Encoding.UTF8));
     }
 }
