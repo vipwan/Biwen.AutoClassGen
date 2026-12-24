@@ -36,6 +36,8 @@ public class GeneratorRegressionTests
     /// 验证修改一个枚举、DTO 对应的实体或接口后，生成器只更新受影响的输出，并复用另一个目标的缓存。
     /// </summary>
     [Theory]
+    [InlineData("AutoQuery.Source", "public class A { public int Old {get;} } [AutoQuery<A>] public class First { [QueryEqual] public int Old {get;} }",
+        "public class B { public int Keep {get;} } [AutoQuery<B>] public class Second { [QueryEqual] public int Keep {get;} }")]
     [InlineData("AutoDescription.Source", "[AutoDescription] public enum First { Old }",
         "[AutoDescription] public enum Second { Keep }")]
     [InlineData("AutoDto.Source", "public class First { public int Old {get;set;} } [AutoDto<First>] public partial class FirstDto {}",
@@ -47,6 +49,7 @@ public class GeneratorRegressionTests
         IIncrementalGenerator generator = step switch
         {
             "AutoDescription.Source" => new AutoDescriptionSourceGenerator(),
+            "AutoQuery.Source" => new AutoQuerySourceGenerator(),
             "AutoDto.Source" => new AutoDtoSourceGenerator(),
             _ => new AutoGenSourceGenerator()
         };
@@ -187,6 +190,94 @@ public class GeneratorRegressionTests
             Assert.Equal(version == LanguageVersion.CSharp10 ? SyntaxKind.FileScopedNamespaceDeclaration
                 : SyntaxKind.NamespaceDeclaration, declaration.Kind());
         }
+    }
+
+    /// <summary>
+    /// 验证可空范围、继承属性和字符串条件按交集筛选，并保留零值、布尔假值和构造查询时的参数。
+    /// </summary>
+    [Fact]
+    public void AutoQueryCombinesOptionalConditions()
+    {
+        var assembly = Generate(new AutoQuerySourceGenerator(), """
+            using System.Linq;
+            namespace Sample;
+            public class Base { public string Name { get; set; } }
+            public class User : Base { public int? Age { get; set; } public bool Active { get; set; } }
+            [AutoQuery<User>] public class Filter {
+                [QueryContains(nameof(User.Name))] public string Term { get; set; }
+                [QueryGreaterThanOrEqual(nameof(User.Age))] public int? Min { get; set; }
+                [QueryLessThanOrEqual(nameof(User.Age))] public int? Max { get; set; }
+                [QueryEqual] public bool? Active { get; set; }
+                public int Page { get; set; }
+            }
+            public static class Probe {
+                public static string Run() {
+                    var users = new[] {
+                        new User { Name = "Tom", Age = 0 }, new User { Name = "Tommy", Age = 2 },
+                        new User { Name = "Tom", Age = 1, Active = true }, new User { Name = "Tom", Age = -1 },
+                        new User { Name = "Tom", Age = 3 }, new User { Name = "Tom" },
+                        new User { Age = 1 }, new User { Name = "Sue", Age = 1 }
+                    }.AsQueryable();
+                    var filter = new Filter { Term = "  " };
+                    if (users.ApplyQuery(filter) != users) return "unexpected filter";
+                    filter.Term = "om"; filter.Min = 0; filter.Max = 2; filter.Active = false;
+                    var query = users.ApplyQuery(filter);
+                    filter.Term = "Sue";
+                    return string.Join(",", query.Select(u => u.Name));
+                }
+            }
+            """);
+        Assert.Equal("Tom,Tommy", assembly.GetType("Sample.Probe")!.GetMethod("Run")!.Invoke(null, null));
+    }
+
+    /// <summary>
+    /// 验证非泛型特性生成的前缀、后缀、不等于及开区间条件。
+    /// </summary>
+    [Fact]
+    public void AutoQuerySupportsNonGenericAttribute()
+    {
+        var assembly = Generate(new AutoQuerySourceGenerator(), """
+            using System.Linq;
+            public class Row { public string Code { get; set; } public int Id { get; set; } }
+            [AutoQuery(typeof(Row))] public class Filter {
+                [QueryStartsWith("Code")] public string Prefix => "a";
+                [QueryEndsWith("Code")] public string Suffix => "z";
+                [QueryNotEqual] public int Id => 2;
+                [QueryGreaterThan("Id")] public int Lower => 0;
+                [QueryLessThan("Id")] public int Upper => 3;
+                public static int Run() => new[] {
+                    new Row { Code = "az", Id = 0 }, new Row { Code = "az", Id = 1 },
+                    new Row { Code = "az", Id = 2 }, new Row { Code = "az", Id = 3 },
+                    new Row { Code = "ab", Id = 1 }, new Row { Code = "bz", Id = 1 }
+                }.AsQueryable().ApplyQuery(new Filter()).Single().Id;
+            }
+            """, LanguageVersion.CSharp7_3);
+        Assert.Equal(1, assembly.GetType("Filter")!.GetMethod("Run")!.Invoke(null, null));
+    }
+
+    /// <summary>
+    /// 验证缺少条件、属性不存在、类型不匹配或运算符不适用时报告编译错误，防止静默漏筛。
+    /// </summary>
+    [Theory]
+    [InlineData("", "BWQ001")]
+    [InlineData("[QueryEqual] public int Missing { get; set; }", "BWQ002")]
+    [InlineData("[QueryEqual] public string Id { get; set; }", "BWQ002")]
+    [InlineData("[QueryContains] public int Id { get; set; }", "BWQ002")]
+    [InlineData("[QueryEqual, QueryNotEqual] public int Id { get; set; }", "BWQ002")]
+    public void AutoQueryRejectsInvalidConditions(string property, string id)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var tree = CSharpSyntaxTree.ParseText($$"""
+            using Biwen.AutoClassGen.Attributes;
+            public class Row { public int Id { get; set; } }
+            [AutoQuery<Row>] public class Filter { {{property}} }
+            """, cancellationToken: ct);
+        var compilation = CSharpCompilation.Create("Invalid", [tree], References);
+        var result = CSharpGeneratorDriver.Create(new AutoQuerySourceGenerator()).RunGenerators(compilation, ct).GetRunResult();
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal(id, diagnostic.Id);
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        Assert.Empty(result.GeneratedTrees);
     }
 
     private static readonly MetadataReference[] References =

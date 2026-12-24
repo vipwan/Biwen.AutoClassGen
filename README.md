@@ -10,6 +10,7 @@ Biwen.AutoClassGen 是一个代码生成工具库，通过源代码生成器（S
 ## 主要功能
 
 - **DTO自动生成**：自动从实体类生成DTO对象，并创建映射扩展方法
+- **AutoQuery 查询条件生成**：根据属性特性生成 `IQueryable<T>.ApplyQuery` 扩展方法，支持可选条件、文本匹配和范围筛选
 - **Curd服务生成**：为标注了特性的实体类生成常见的CRUD服务接口与实现
 - **请求对象生成**：快速生成具有相同字段的请求对象族，减少重复工作
 - **AOP装饰器模式**：自动实现装饰器模式，无需手动编写大量样板代码
@@ -147,11 +148,30 @@ Console.WriteLine(UserStatus.Deleted.Description()); // 输出: 已删除
 ```
 
 
+#### 7. AutoQuery（自动生成查询条件）
+
+```csharp
+[AutoQuery<User>]
+public class UserQuery
+{
+    [QueryContains(nameof(User.FirstName))]
+    public string? Name { get; set; }
+
+    [QueryGreaterThanOrEqual(nameof(User.Age))]
+    public int? MinAge { get; set; }
+}
+
+// 在业务方法中组合查询
+var filter = new UserQuery { Name = "biwen", MinAge = 19 };
+var result = users.AsQueryable().ApplyQuery(filter).ToList();
+```
+
 ### 详细文档
 
 以下是每个功能的详细使用说明：
 
 - [DTO生成器使用文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-Dto.md)
+- [AutoQuery 查询条件生成器使用文档](Gen-AutoQuery.md)
 - [请求对象生成器文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-request.md)
 - [装饰器模式生成器文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-Decor.md)
 - [依赖注入自动注册文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-AutoInject.md)

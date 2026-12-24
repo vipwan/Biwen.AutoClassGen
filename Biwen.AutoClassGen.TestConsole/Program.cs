@@ -10,6 +10,7 @@ using Biwen.AutoClassGen.TestConsole.Decors;
 using Biwen.AutoClassGen.TestConsole.Dtos;
 using Biwen.AutoClassGen.TestConsole.Entitys;
 using Biwen.AutoClassGen.TestConsole.ForBiwenQuickApi;
+using Biwen.AutoClassGen.TestConsole.Queries;
 using Biwen.AutoClassGen.TestConsole.Services;
 using Biwen.AutoClassGen.TestConsole.Services.ForCurd;
 using Biwen.AutoClassGen.TestLib;
@@ -164,6 +165,11 @@ var user3 = new User
 };
 
 var users = new List<User> { user, user3 };
+// AutoQuery 组合姓名和年龄条件，示例中只有 biwen2 满足条件。
+var filter = new UserQuery { Name = "biwen", MinAge = 19, MaxAge = 25 };
+var matches = users.AsQueryable().ApplyQuery(filter).Select(item => item.FirstName).ToList();
+Console.WriteLine($"AutoQuery: {string.Join(", ", matches)}");
+
 var list = users.AsQueryable().ProjectToUserDto().ToList();
 
 Console.WriteLine("project to dto:");
