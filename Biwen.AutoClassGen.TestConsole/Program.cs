@@ -53,6 +53,12 @@ builder.Services.AddAutoDecor();
 
 var app = builder.Build();
 
+app.MapAutoEndpoints();
+if (args.Contains("--endpoints"))
+{
+    await app.RunAsync("http://127.0.0.1:5088");
+    return;
+}
 
 using var scope = app.Services.CreateScope();
 // get IHelloService

@@ -11,6 +11,7 @@ Biwen.AutoClassGen 是一个代码生成工具库，通过源代码生成器（S
 
 - **DTO自动生成**：自动从实体类生成DTO对象，并创建映射扩展方法
 - **AutoQuery 查询条件生成**：根据属性特性生成 `IQueryable<T>.ApplyQuery` 扩展方法，支持可选条件、文本匹配和范围筛选
+- **AutoEndpoint 端点注册**：为显式标注的静态方法生成 ASP.NET Core Minimal API 路由注册代码
 - **Curd服务生成**：为标注了特性的实体类生成常见的CRUD服务接口与实现
 - **请求对象生成**：快速生成具有相同字段的请求对象族，减少重复工作
 - **AOP装饰器模式**：自动实现装饰器模式，无需手动编写大量样板代码
@@ -166,12 +167,32 @@ var filter = new UserQuery { Name = "biwen", MinAge = 19 };
 var result = users.AsQueryable().ApplyQuery(filter).ToList();
 ```
 
+#### 8. AutoEndpoint（自动注册 Minimal API 端点）
+
+```csharp
+using Biwen.AutoClassGen;
+using Biwen.AutoClassGen.Attributes;
+using Microsoft.AspNetCore.Mvc;
+
+var app = WebApplication.CreateBuilder(args).Build();
+app.MapAutoEndpoints();
+app.Run();
+
+[AutoEndpoint("/api/greetings", Tag = "Greetings")]
+public static class GreetingEndpoints
+{
+    [HttpGet("{name}", Name = "GetGreeting")]
+    public static string Get(string name) => $"Hello {name}";
+}
+```
+
 ### 详细文档
 
 以下是每个功能的详细使用说明：
 
 - [DTO生成器使用文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-Dto.md)
 - [AutoQuery 查询条件生成器使用文档](Gen-AutoQuery.md)
+- [AutoEndpoint 端点注册使用文档](Gen-AutoEndpoint.md)
 - [请求对象生成器文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-request.md)
 - [装饰器模式生成器文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-Decor.md)
 - [依赖注入自动注册文档](https://github.com/vipwan/Biwen.AutoClassGen/blob/master/Gen-AutoInject.md)

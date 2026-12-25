@@ -10,7 +10,7 @@ namespace AutoClassGenTest;
 /// <summary>
 /// 验证源生成器生成的代码能正确编译和运行，并检查增量生成时的缓存复用情况。
 /// </summary>
-public class GeneratorRegressionTests
+public partial class GeneratorRegressionTests
 {
     /// <summary>
     /// 验证泛型和非泛型 AutoDto 特性引用同一个嵌套类型时，只生成一份嵌套 DTO。
